@@ -1,10 +1,15 @@
 # redcg — EDCG surface syntax over Ludemann's record-threaded back-end
 
-`redcg` lets you write multi-accumulator predicates in **exactly EDCG's
-syntax** — `acc_info/5`, `pass_info/1`, `pred_info/3` declarations and `-->>`
-rules with `Term:Acc` (accumulate) / `V/Acc` (read) — while the expansion runs
-on **Peter Ludemann's record-threading technique** instead of EDCG's
-per-accumulator argument threading.
+`redcg` lets you write multi-accumulator predicates in **EDCG's syntax** —
+`acc_info/5`, `pass_info/1`, `pred_info/3` declarations and `-->>` rules with the
+built-in `dcg` accumulator, bare-list terminals, `[T]:Acc`, `X/Acc`, `Acc/X`,
+`X/Acc/Y` and `insert/2` — while the expansion runs on **Peter Ludemann's
+record-threading technique** instead of EDCG's per-accumulator argument threading.
+
+**Backwards-compatible with `library(edcg)`:** an EDCG program runs under redcg
+by swapping `library(edcg)`→`library(redcg)` and the `edcg:`→`redcg:` declaration
+prefix. EDCG's own `synopsis`, `unique`, and `puzzle` example programs pass
+verbatim under redcg (see `prolog/redcg.plt`).
 
 Like `library(edcg)`, the module **exports nothing** but its operators and an
 opt-in sentinel. You contribute declarations as **`redcg:`-qualified multifile
@@ -94,19 +99,21 @@ disjunction). This is the exact hazard EDCG's `_merge_acc` exists to handle.
 
 ## Deliberate limits
 
+- **Declarations must precede the `-->>` rules.** redcg emits one shared
+  `:- record` at the first rule in a file, so every `acc_info`/`pass_info` must
+  be declared above it (EDCG's own example files all follow this).
 - **One shared record layout per file.** All accumulators/passed args in a file
-  share the single `redcg_state` compound.
-- **`X/Acc/Y` (spanning read) and `Acc/X` (read-final) are unsupported** and
-  throw a clear `redcg(unsupported_span/…)` / `unsupported_final/…` error — they
-  rely on difference-list endpoints an eager record can't expose. Use a
-  list-collecting accumulator and read the wrapper's Out instead.
+  share the single `redcg_state` compound. (EDCG has the same per-file view.)
+- **`Acc/X` (read-final) and `X/Acc/Y` (read-current-and-final)** are supported
+  by threading the *clause-final* record: `Acc/X` / the `Y` in `X/Acc/Y` unify
+  with the accumulator's value at the end of the clause, matching EDCG.
 - Cuts inside `-->>` bodies inherit EDCG's own caveat; verify the expansion with
   `listing/1` if a rule cuts (note: the SWI pretty-printer can garble a
   nested-`->` clause; `write_canonical/1` shows the true term).
 
 ## Tests
 
-`prolog/redcg.plt` — a plunit suite (8 tests). This is a pure-Prolog pack, so
+`prolog/redcg.plt` — a plunit suite (12 tests, incl. EDCG backwards-compat regressions). This is a pure-Prolog pack, so
 (like `library(edcg)`) the tests are **not** run automatically on install:
 `pack_install/2`'s `test(true)` build step only fires for packs with foreign
 (C) components. Run them manually against a checkout:
@@ -116,5 +123,5 @@ disjunction). This is the exact hazard EDCG's `_merge_acc` exists to handle.
    consult('prolog/redcg.plt'),
    load_test_files([]),
    run_tests.
-% % All 8 tests passed
+% % All 12 tests passed
 ```

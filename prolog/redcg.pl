@@ -4,56 +4,70 @@
     redcg_import_sentinel/0
 ]).
 
-/** <module> redcg — EDCG front-end over a record-threaded (Ludemann) back-end
+/** <module> redcg — EDCG-compatible front-end over a record-threaded back-end
 
-Write multi-accumulator predicates in *exactly* EDCG's surface syntax — the
-declarations `redcg:acc_info/5`, `redcg:pass_info/1`, `redcg:pred_info/3` and
-`-->>` rules with `Term:Acc` (accumulate) and `V/Acc` (read) — but have them
-expand onto Peter Ludemann's record-threading technique: all hidden state is
-packed into a single `:- record` term (library(record)) threaded through one
-hidden In/Out pair, with every field read/write inlined to plain unification at
-expansion time (the outcome Ludemann gets from `goal_expansion`).
+Write multi-accumulator predicates in EDCG's surface syntax — the declarations
+`redcg:acc_info/5`, `redcg:pass_info/1`, `redcg:pred_info/3` and `-->>` rules
+with `[Term]:Acc` (accumulate), bare `[Term]` (accumulate onto the built-in
+`dcg` list), `X/Acc` (read current), `Acc/X` (read final), `X/Acc/Y` (read both)
+and `insert/2` — but have them expand onto Peter Ludemann's record-threading
+technique: all hidden state is packed into a single `:- record` term
+(library(record)) threaded through one hidden In/Out pair, with every field
+read/write inlined to plain unification at expansion time.
+
+**Backwards compatibility with library(edcg).** An EDCG program should run under
+redcg by swapping `library(edcg)` for `library(redcg)` and the `edcg:`
+declaration prefix for `redcg:`. redcg matches EDCG on: the built-in `dcg`
+accumulator, bare-list terminals, the `[T]:Acc` / `X/Acc` / `Acc/X` / `X/Acc/Y`
+/ `insert/2` operators, cuts and `{}` in bodies, arbitrary-arity base
+predicates, and the per-accumulator `In`/`Out` public-argument convention
+(accumulator = +2 args, passed arg = +1, in `pred_info` order). Accumulator
+*direction* follows your `acc_info/5` declaration positionally, exactly as EDCG.
 
 Like EDCG, this module *exports nothing* but its operators and the opt-in
-sentinel. You declare accumulators/passed-args/predicates with the `redcg:`
-module prefix, as multifile facts:
+sentinel. Declarations are `redcg:`-qualified multifile facts:
 
 ```
-:- redcg:acc_info(count, X, In, Out, plus(X, In, Out)).
-:- redcg:pass_info(limit).
-:- redcg:pred_info(sum_e, 1, [count]).
+redcg:acc_info(count, X, In, Out, plus(X, In, Out)).
+redcg:pass_info(limit).
+redcg:pred_info(sum_e, 1, [count]).
 ```
-
-The *public* calling convention is EDCG's: each predicate gets per-accumulator
-`In`/`Out` argument pairs appended (an accumulator adds 2, a passed arg adds 1),
-so `sum_e([10,20,30], 0, Total)` works just as under `library(edcg)`. A generated
-wrapper packs those seeds into the state record, runs the record-threaded inner
-predicate, and unpacks the results.
 
 Enable expansion in a module by importing this one (`:- use_module(library(redcg))`);
 the import is the opt-in signal, exactly as EDCG uses its own sentinel.
 
-See README.md for the design write-up, the honest EDCG-vs-record benchmark, and
-the deliberate limits (single shared record layout per file; `X/Acc/Y` and
-`Acc/X` difference-list reads are unsupported).
+See README.md for the design write-up and the honest EDCG-vs-record benchmark.
 */
 
 :- use_module(library(record)).
-:- use_module(library(lists), [member/2, nth1/3, append/3]).
+:- use_module(library(lists), [nth1/3, append/3]).
 
 % ---- user-facing declaration hooks (multifile, `redcg:`-qualified) ----------
-% These are the EDCG-style contract: users add clauses/facts with the redcg:
-% prefix. Declared multifile so a client file can contribute them; zero clauses
-% fail cleanly (verified), which is what the expansion probes rely on.
+% EDCG-style contract: users add facts with the redcg: prefix. Declared
+% multifile so a client file can contribute them; zero clauses fail cleanly.
 
 :- multifile
-    acc_info/5,          % acc_info(Name, Term, In, Out, Joiner)
+    acc_info/5,          % acc_info(Name, Term, Left, Right, Joiner)
     pass_info/1,         % pass_info(Name)
     pred_info/3.         % pred_info(Name, BaseArity, HiddenList)
 
+% ---- built-in accumulators (EDCG parity) ------------------------------------
+% `dcg` is the standard DCG list accumulator, always available (as in EDCG):
+% threading Left = [Term|Right] builds the list in forward order.
+builtin_acc_info(dcg, T, S0, S, S0 = [T|S]).
+
+% acc_lookup/5: resolve a name against user acc_info first, then the built-ins.
+acc_lookup(Name, Term, Left, Right, Joiner) :-
+    ( acc_info(Name, Term, Left, Right, Joiner) *-> true
+    ; builtin_acc_info(Name, Term, Left, Right, Joiner) ).
+
+% is_acc/1: is Name an accumulator (user-declared or built-in)?
+is_acc(Name) :- acc_info(Name, _,_,_,_), !.
+is_acc(Name) :- builtin_acc_info(Name, _,_,_,_).
+
 % ---- per-source-file expansion state ----------------------------------------
 % Keyed by source file so a re-consult re-emits the record directive + wrappers
-% (a persistent flag would survive reload and leave wrappers missing — verified).
+% (a persistent flag would survive reload and leave wrappers missing).
 
 :- dynamic record_emitted/1.     % record_emitted(SourceFile)
 :- dynamic wrapper_done/3.        % wrapper_done(SourceFile, Name, BaseArity)
@@ -61,7 +75,7 @@ the deliberate limits (single shared record layout per file; `X/Acc/Y` and
 % Reset this file's emission state at the start of every (re)load. NOT gated on
 % wants_expansion: begin_of_file fires BEFORE the client's use_module(library(redcg))
 % runs, so the sentinel isn't visible yet. Resetting a non-redcg file's (absent)
-% flags is a harmless no-op, and this guarantees a clean slate on every re-consult.
+% flags is a harmless no-op, and guarantees a clean slate on every re-consult.
 user:term_expansion(begin_of_file, _) :-
     prolog_load_context(source, File),
     retractall(record_emitted(File)),
@@ -77,14 +91,15 @@ wants_expansion :-
     predicate_property(M:redcg_import_sentinel, imported_from(redcg)).
 
 % ---- field layout -----------------------------------------------------------
-% Derived from the declared facts, recomputed each expansion (no imperative
-% accumulation): all accumulators first, then passed args. sort/2 makes the
-% layout deterministic and independent of clause/load order — the only
-% requirement is that every rule in a file sees the same set of declarations.
+% Derived from the declared facts plus the built-in `dcg`, recomputed each
+% expansion. sort/2 makes the layout deterministic and order-independent; the
+% only requirement is that every rule in a file sees the same declarations.
 
 field_order(Fields) :-
-    findall(A, acc_info(A,_,_,_,_), As0),  sort(As0, As),
-    findall(P, pass_info(P),        Ps0),  sort(Ps0, Ps),
+    findall(A, acc_info(A,_,_,_,_), As0),
+    findall(P, pass_info(P),        Ps0),
+    sort([dcg|As0], As),           % `dcg` is always an available accumulator
+    sort(Ps0, Ps),
     append(As, Ps, Fields).
 
 % ---- clause expansion -------------------------------------------------------
@@ -102,7 +117,9 @@ expand_rule(H, B, Clauses) :-
     internal_name(Name, IName),
     IHead =.. [IName | BaseArgs],
     add_state_pair(IHead, S0, S, IHeadS),
-    expand_body(B, S0, S, Fields, TBody),
+    % S is the clause-final record; Acc/X and X/Acc/Y read their final values
+    % from it. (It is the same variable threaded out of the last body goal.)
+    expand_body(B, S0, S, S, Fields, TBody),
     Clause = (IHeadS :- TBody),
     preamble(Name, BaseArity, Hidden, Fields, Pre),
     append(Pre, [Clause], Clauses).
@@ -150,7 +167,7 @@ wrapper_clause(Name, BaseArity, Hidden, Wrapper) :-
 %                        pass => [In] public arg, seed In, no output.
 hidden_public_args([], [], [], []).
 hidden_public_args([Nm|T], Pub, Seeds, Outs) :-
-    ( acc_info(Nm, _,_,_,_) ->
+    ( is_acc(Nm) ->
         Seed =.. [Nm, In], Pub = [In,Out|PubT], Seeds = [Seed|SeedsT],
         Outs = [out(Nm,Out)|OutsT]
     ; pass_info(Nm) ->
@@ -165,64 +182,73 @@ bind_out_goals([out(Nm,Var)|T], S, (Get, Rest)) :-
     Get =.. [Getter, S, Var],
     bind_out_goals(T, S, Rest).
 
-% ---- body expansion (record threaded as S_in -> S_out) ----------------------
+% ---- body expansion ---------------------------------------------------------
+% expand_body(+Body, +Sin, -Sout, +SFinal, +Fields, -Goal)
+%   Sin/Sout : the record threaded through this goal.
+%   SFinal   : the clause-final record (constant across the clause) — the source
+%              of an accumulator's "final" value for Acc/X and X/Acc/Y.
 
-% expand_body(+Body, +Sin, +Sout, +Fields, -Goal)
-expand_body((A, B), Sin, Sout, F, (GA, GB)) :- !,
-    expand_body(A, Sin, Smid, F, GA),
-    expand_body(B, Smid, Sout, F, GB).
+expand_body((A, B), Sin, Sout, SF, F, (GA, GB)) :- !,
+    expand_body(A, Sin, Smid, SF, F, GA),
+    expand_body(B, Smid, Sout, SF, F, GB).
 % If-then-else and disjunction: each arm may advance the record differently, so
 % each threads to its OWN fresh output var and is reconciled to the shared Sout
 % by a RUNTIME `Sout = SbranchOut` goal. Sharing one Sout term across arms at
 % expansion time would wrongly cross-link their field vars — the exact hazard
 % EDCG's `_merge_acc` exists to handle.
-expand_body((C -> T ; E), Sin, Sout, F, (GC -> GT2 ; GE2)) :- !,
-    expand_body(C, Sin, Sc, F, GC),
-    expand_body(T, Sc, St, F, GT), close_branch(St, Sout, GT, GT2),
-    expand_body(E, Sin, Se, F, GE), close_branch(Se, Sout, GE, GE2).
-expand_body((C *-> T ; E), Sin, Sout, F, (GC *-> GT2 ; GE2)) :- !,
-    expand_body(C, Sin, Sc, F, GC),
-    expand_body(T, Sc, St, F, GT), close_branch(St, Sout, GT, GT2),
-    expand_body(E, Sin, Se, F, GE), close_branch(Se, Sout, GE, GE2).
-expand_body((A ; B), Sin, Sout, F, (GA2 ; GB2)) :- !,
-    expand_body(A, Sin, Sa, F, GA), close_branch(Sa, Sout, GA, GA2),
-    expand_body(B, Sin, Sb, F, GB), close_branch(Sb, Sout, GB, GB2).
-expand_body((C -> T), Sin, Sout, F, (GC -> GT)) :- !,
-    expand_body(C, Sin, Sc, F, GC),
-    expand_body(T, Sc, Sout, F, GT).
-expand_body((\+ A), Sin, Sout, F, (\+ GA)) :- !,
+expand_body((C -> T ; E), Sin, Sout, SF, F, (GC -> GT2 ; GE2)) :- !,
+    expand_body(C, Sin, Sc, SF, F, GC),
+    expand_body(T, Sc, St, SF, F, GT), close_branch(St, Sout, GT, GT2),
+    expand_body(E, Sin, Se, SF, F, GE), close_branch(Se, Sout, GE, GE2).
+expand_body((C *-> T ; E), Sin, Sout, SF, F, (GC *-> GT2 ; GE2)) :- !,
+    expand_body(C, Sin, Sc, SF, F, GC),
+    expand_body(T, Sc, St, SF, F, GT), close_branch(St, Sout, GT, GT2),
+    expand_body(E, Sin, Se, SF, F, GE), close_branch(Se, Sout, GE, GE2).
+expand_body((A ; B), Sin, Sout, SF, F, (GA2 ; GB2)) :- !,
+    expand_body(A, Sin, Sa, SF, F, GA), close_branch(Sa, Sout, GA, GA2),
+    expand_body(B, Sin, Sb, SF, F, GB), close_branch(Sb, Sout, GB, GB2).
+expand_body((C -> T), Sin, Sout, SF, F, (GC -> GT)) :- !,
+    expand_body(C, Sin, Sc, SF, F, GC),
+    expand_body(T, Sc, Sout, SF, F, GT).
+expand_body((\+ A), Sin, Sout, SF, F, (\+ GA)) :- !,
     Sout = Sin,
-    expand_body(A, Sin, _, F, GA).
-expand_body({G}, Sin, Sout, _, G) :- !, Sout = Sin.
-expand_body([], Sin, Sout, _, true) :- !, Sout = Sin.   % empty step, no accumulation
-expand_body(List, Sin, _Sout, F, _Goal) :-
-    is_list(List), List \== [], !,                       % a bare list has no accumulator
-    _ = Sin, _ = F,
-    throw(error(redcg(bare_list_needs_acc(List)), _)).
-expand_body(insert(L,R):Acc, Sin, Sout, F, Goal) :-
-    atom(Acc), acc_info(Acc,_,_,_,_), !,                 % insert(Left,Right):Acc endpoints
+    expand_body(A, Sin, _, SF, F, GA).
+expand_body(!, Sin, Sout, _SF, _F, !) :- !, Sout = Sin.       % cut: preserved literally
+expand_body({G}, Sin, Sout, _SF, _F, G) :- !, Sout = Sin.     % {Goal}: no threading
+expand_body([], Sin, Sout, _SF, _F, true) :- !, Sout = Sin.   % empty terminal
+% bare list terminal => accumulate onto the built-in `dcg` accumulator (EDCG).
+expand_body(List, Sin, Sout, _SF, F, Goal) :-
+    is_list(List), List \== [], !,
+    accumulate_list(List, dcg, Sin, Sout, F, Goal).
+expand_body(insert(L,R):Acc, Sin, Sout, _SF, F, Goal) :-
+    atom(Acc), is_acc(Acc), !,                           % insert(Left,Right):Acc endpoints
     insert_acc(Acc, L, R, Sin, Sout, F, Goal).
-expand_body(List:Acc, Sin, Sout, F, Goal) :-
+expand_body(insert(L,R), Sin, Sout, _SF, F, Goal) :- !,  % bare insert => dcg
+    insert_acc(dcg, L, R, Sin, Sout, F, Goal).
+expand_body(List:Acc, Sin, Sout, _SF, F, Goal) :-
     is_list(List), !,                                    % [Term,...]:Acc -> accumulate
     accumulate_list(List, Acc, Sin, Sout, F, Goal).
-expand_body(V/Acc/V2, _Sin, _Sout, _F, _Goal) :-
-    atom(Acc), acc_info(Acc,_,_,_,_), !,                 % X/Acc/Y spanning read (unsupported)
-    throw(error(redcg(unsupported_span(V/Acc/V2)), _)).
-expand_body(V/Name, Sin, Sout, F, Goal) :-
-    atom(Name), ( acc_info(Name,_,_,_,_) ; pass_info(Name) ), !,  % V/Acc or V/Pass: read current
+expand_body(X/Acc/Y, Sin, Sout, SF, F, (GC, GFin)) :-
+    atom(Acc), is_acc(Acc), !,                           % X/Acc/Y: read current AND final
+    Sout = Sin,
+    read_field(Acc, Sin, X, F, GC),
+    read_field(Acc, SF,  Y, F, GFin).
+expand_body(V/Name, Sin, Sout, _SF, F, Goal) :-
+    atom(Name), ( is_acc(Name) ; pass_info(Name) ), !,   % V/Acc or V/Pass: read current
     Sout = Sin,
     read_field(Name, Sin, V, F, Goal).
-expand_body(Name/V, _Sin, _Sout, _F, _Goal) :-
-    atom(Name), acc_info(Name,_,_,_,_), !,               % Acc/X read-final (unsupported)
-    throw(error(redcg(unsupported_final(Name/V)), _)).
-expand_body(G, Sin, Sout, _, GT) :-
+expand_body(Name/V, Sin, Sout, SF, F, Goal) :-
+    atom(Name), is_acc(Name), !,                         % Acc/X: read FINAL value
+    Sout = Sin,
+    read_field(Name, SF, V, F, Goal).
+expand_body(G, Sin, Sout, _SF, _F, GT) :-
     functor(G, Nm, Ar),
     pred_info(Nm, Ar, _), !,                             % hidden-param predicate call
     internal_name(Nm, INm),
     G =.. [Nm | Args],
     G2 =.. [INm | Args],
     add_state_pair(G2, Sin, Sout, GT).
-expand_body(G, Sin, Sout, _, G) :- Sout = Sin.           % plain goal, no threading
+expand_body(G, Sin, Sout, _SF, _F, G) :- Sout = Sin.     % plain goal, no threading
 
 % close a branch: reconcile the branch's own output record Sbr to the shared
 % Sout via a runtime unification appended to the branch goal.
@@ -230,7 +256,7 @@ close_branch(Sbr, Sout, G, (G, Sout = Sbr)).
 
 % accumulate each element of List into accumulator Acc, threading the record.
 accumulate_list(List, Acc, Sin, Sout, Fields, Goal) :-
-    ( acc_info(Acc, _,_,_,_) -> true
+    ( is_acc(Acc) -> true
     ; throw(error(redcg(unknown_accumulator(Acc)), _)) ),
     nth1(P, Fields, Acc), !,
     read_field_at(P, Fields, Sin, In0),                  % current value
@@ -240,15 +266,17 @@ accumulate_list(List, Acc, Sin, Sout, Fields, Goal) :-
 
 chain_joiner([], _, In, In, true).
 chain_joiner([E|Es], Acc, In0, InN, (J, Js)) :-
-    acc_info(Acc, TermT, InT, OutT, JoinerT),
-    copy_term(acc(TermT,InT,OutT,JoinerT), acc(TermC,InC,OutC,JoinerC)),
-    TermC = E, InC = In0, OutC = In1,
+    acc_lookup(Acc, TermT, LeftT, RightT, JoinerT),
+    copy_term(acc(TermT,LeftT,RightT,JoinerT), acc(TermC,LeftC,RightC,JoinerC)),
+    TermC = E, LeftC = In0, RightC = In1,
     J = JoinerC,
     chain_joiner(Es, Acc, In1, InN, Js).
 
 % insert(Left,Right):Acc — Left unifies with the accumulator's current value,
 % Right becomes the new value. Mirrors EDCG's insert/2 for endpoint control.
 insert_acc(Acc, Left, Right, Sin, Sout, Fields, (Left = In0)) :-
+    ( is_acc(Acc) -> true
+    ; throw(error(redcg(unknown_accumulator(Acc)), _)) ),
     nth1(P, Fields, Acc), !,
     read_field_at(P, Fields, Sin, In0),
     set_field_at(P, Fields, Sin, Sout, Right).
@@ -289,9 +317,3 @@ redcg_detail(unknown_hidden(N)) -->
     ['redcg: ~w is not a declared accumulator or passed argument'-[N]].
 redcg_detail(unknown_accumulator(N)) -->
     ['redcg: ~w is not a declared accumulator'-[N]].
-redcg_detail(bare_list_needs_acc(L)) -->
-    ['redcg: bare list ~w in a body needs an explicit :Accumulator'-[L]].
-redcg_detail(unsupported_span(T)) -->
-    ['redcg: ~w (spanning X/Acc/Y read) is unsupported by the eager-record back-end'-[T]].
-redcg_detail(unsupported_final(T)) -->
-    ['redcg: ~w (read-final Acc/X) is unsupported by the eager-record back-end'-[T]].
